@@ -1,6 +1,7 @@
 #include <atomic>
 #include <chrono>
 #include <coroutine>
+#include <cstdio>
 #include <expected>
 #include <memory>
 #include <memory_resource>
@@ -62,6 +63,33 @@ struct counted_inline_executor
   std::pmr::memory_resource* allocator;
   auto resource() const noexcept { return allocator; }
   template<class F> void execute(F&& function) { function(); }
+};
+
+// Rejects every execute() at dispatch time. Scheduler rejections must surface
+// through the task pipeline (inline fallback for continuations, exceptions
+// from submit) instead of terminating, silently retrying, or hanging.
+class rejecting_executor
+{
+public:
+  explicit rejecting_executor(std::atomic<int>* rejections)
+    : rejections_(rejections)
+  {
+  }
+
+  template<class F>
+  void execute(F&&)
+  {
+    rejections_->fetch_add(1);
+    throw std::runtime_error("scheduler rejected the operation");
+  }
+
+  std::pmr::memory_resource* resource() const noexcept
+  {
+    return std::pmr::get_default_resource();
+  }
+
+private:
+  std::atomic<int>* rejections_;
 };
 
 void test_small_submit_allocations()
@@ -349,6 +377,398 @@ void test_move_only_and_races(modern::thread_pool& pool)
   require(completed.load(std::memory_order_relaxed) == iterations,
     "completion/await registration race lost a resume");
 }
+
+// Completion of a task must not become observable while frame locals are
+// still being destroyed: observers woken by the completion (get(), chained
+// continuations) may depend on resources the frame still owns.
+class cleanup_probe
+{
+public:
+  cleanup_probe(
+    modern::sync::manual_reset_event* entered,
+    std::atomic<bool>* cleanup_done,
+    modern::sync::manual_reset_event* gate,
+    modern::sync::manual_reset_event* cleanup_finished = nullptr)
+    : entered_(entered), cleanup_done_(cleanup_done), gate_(gate),
+      cleanup_finished_(cleanup_finished)
+  {
+  }
+
+  ~cleanup_probe()
+  {
+    entered_->set();
+    if (gate_)
+      gate_->wait();
+    cleanup_done_->store(true);
+    // Signals only after cleanup_done_, so a waiter can safely read both.
+    if (cleanup_finished_)
+      cleanup_finished_->set();
+  }
+
+private:
+  modern::sync::manual_reset_event* entered_;
+  std::atomic<bool>* cleanup_done_;
+  modern::sync::manual_reset_event* gate_;
+  modern::sync::manual_reset_event* cleanup_finished_;
+};
+
+// Guarantees the blocking gates open while an assertion failure unwinds, so
+// the completing worker can finish and the scoped pool can join.
+struct event_releaser
+{
+  event_releaser(
+    modern::sync::manual_reset_event* release,
+    modern::sync::manual_reset_event* hold)
+    : release_(release), hold_(hold)
+  {
+  }
+
+  ~event_releaser()
+  {
+    release_->set();
+    hold_->set();
+  }
+
+private:
+  modern::sync::manual_reset_event* release_;
+  modern::sync::manual_reset_event* hold_;
+};
+
+int completion_case_failures = 0;
+
+void run_case(const char* name, void (*fn)())
+{
+  try { fn(); std::printf("CASE %s: PASS\n", name); }
+  catch (const std::exception& e)
+  {
+    ++completion_case_failures;
+    std::printf("CASE %s: FAIL: %s\n", name, e.what());
+  }
+}
+
+void case_a()
+{
+  // Case A: a value task must not report ready() while its frame-local
+  // destructor is still running.
+  modern::sync::manual_reset_event started, release, hold;
+  modern::sync::manual_reset_event cleanup_entered;
+  std::atomic<bool> cleanup_done{false};
+  modern::thread_pool pool{1};
+  event_releaser releaser{&release, &hold};
+  auto subject = [&]() -> modern::task<int>
+  {
+    cleanup_probe probe{&cleanup_entered, &cleanup_done, &hold};
+    co_await modern::submit(pool, [&started] { started.set(); });
+    co_return 42;
+  }();
+  require(started.wait_for(5s), "gated task never reached its suspension");
+  release.set();
+  require(cleanup_entered.wait_for(5s), "frame local destructor never ran");
+  require(!subject.ready(),
+    "completion became observable before frame cleanup finished");
+  hold.set();
+  require(subject.get() == 42, "task value was lost");
+  require(cleanup_done.load(), "cleanup completion was never observed");
+}
+
+void case_b()
+{
+  // Case B: a continuation chained with then_on must observe cleanup as
+  // finished when it runs. The second worker lets the chained continuation
+  // run while the first worker is still blocked inside the frame destructor.
+  modern::sync::manual_reset_event started, release, hold;
+  modern::sync::manual_reset_event cleanup_entered;
+  std::atomic<bool> cleanup_done{false};
+  modern::thread_pool pool{2};
+  event_releaser releaser{&release, &hold};
+  auto parent = [&]() -> modern::task<int>
+  {
+    cleanup_probe probe{&cleanup_entered, &cleanup_done, &hold};
+    co_await modern::submit(pool, [&started] { started.set(); });
+    co_return 42;
+  }();
+  require(started.wait_for(5s), "gated task never reached its suspension");
+  release.set();
+  require(cleanup_entered.wait_for(5s), "frame local destructor never ran");
+  bool continuation_saw_cleanup = false;
+  auto chained = std::move(parent).then_on(pool.get_scheduler(),
+    [&cleanup_done, &continuation_saw_cleanup](int value)
+    {
+      continuation_saw_cleanup = cleanup_done.load();
+      return value;
+    });
+  hold.set();
+  require(chained.get() == 42, "chained task lost its value");
+  require(continuation_saw_cleanup,
+    "chained continuation ran before frame cleanup finished");
+}
+
+void case_c()
+{
+  // Case C: the same ordering guarantee holds for task<void>.
+  modern::sync::manual_reset_event started, release, hold;
+  modern::sync::manual_reset_event cleanup_entered;
+  std::atomic<bool> cleanup_done{false};
+  modern::thread_pool pool{1};
+  event_releaser releaser{&release, &hold};
+  auto subject = [&]() -> modern::task<void>
+  {
+    cleanup_probe probe{&cleanup_entered, &cleanup_done, &hold};
+    co_await modern::submit(pool, [&started] { started.set(); });
+  }();
+  require(started.wait_for(5s), "gated task never reached its suspension");
+  release.set();
+  require(cleanup_entered.wait_for(5s), "frame local destructor never ran");
+  require(!subject.ready(),
+    "completion became observable before frame cleanup finished");
+  hold.set();
+  subject.get();
+  require(cleanup_done.load(), "cleanup completion was never observed");
+}
+
+void case_d()
+{
+  // Case D: move-only results keep the ordering guarantee.
+  modern::sync::manual_reset_event started, release, hold;
+  modern::sync::manual_reset_event cleanup_entered;
+  std::atomic<bool> cleanup_done{false};
+  modern::thread_pool pool{1};
+  event_releaser releaser{&release, &hold};
+  auto subject = [&]() -> modern::task<std::unique_ptr<int>>
+  {
+    cleanup_probe probe{&cleanup_entered, &cleanup_done, &hold};
+    co_await modern::submit(pool, [&started] { started.set(); });
+    co_return std::make_unique<int>(42);
+  }();
+  require(started.wait_for(5s), "gated task never reached its suspension");
+  release.set();
+  require(cleanup_entered.wait_for(5s), "frame local destructor never ran");
+  require(!subject.ready(),
+    "completion became observable before frame cleanup finished");
+  hold.set();
+  auto value = subject.get();
+  require(value && *value == 42, "move-only task value was lost");
+  require(cleanup_done.load(), "cleanup completion was never observed");
+}
+
+void case_e()
+{
+  // Case E: an escaping exception still runs frame cleanup before the task
+  // reports its failure, and the exception is preserved.
+  modern::sync::manual_reset_event started, release;
+  modern::sync::manual_reset_event cleanup_entered;
+  std::atomic<bool> cleanup_done{false};
+  modern::thread_pool pool{1};
+  auto subject = [&]() -> modern::task<int>
+  {
+    cleanup_probe probe{&cleanup_entered, &cleanup_done, nullptr};
+    co_await modern::submit(pool, [&started] { started.set(); });
+    throw std::runtime_error("body failure");
+  }();
+  require(started.wait_for(5s), "gated task never reached its suspension");
+  release.set();
+  bool saw_exception = false;
+  try
+  {
+    subject.get();
+  }
+  catch (const std::runtime_error& error)
+  {
+    saw_exception = std::string{error.what()} == "body failure";
+  }
+  require(saw_exception, "frame exception was not preserved");
+  require(cleanup_done.load(), "cleanup completion was never observed");
+}
+
+void case_f()
+{
+  // Case F: a cancelled await unwinds the frame; cleanup runs and the
+  // cancellation is preserved.
+  modern::sync::manual_reset_event cleanup_entered;
+  std::atomic<bool> cleanup_done{false};
+  modern::thread_pool pool{1};
+  std::stop_source source;
+  source.request_stop();
+  auto subject = [&]() -> modern::task<int>
+  {
+    cleanup_probe probe{&cleanup_entered, &cleanup_done, nullptr};
+    co_await modern::submit(pool, source.get_token(), [] { return 1; });
+    co_return 0;
+  }();
+  bool saw_cancellation = false;
+  try
+  {
+    subject.get();
+  }
+  catch (const modern::operation_cancelled&)
+  {
+    saw_cancellation = true;
+  }
+  require(saw_cancellation, "cancellation was not preserved");
+  require(cleanup_done.load(),
+    "cancelled frame cleanup was never observed");
+}
+
+// A coroutine that never suspends must still run the full completion
+// protocol: frame cleanup completes and the result is published before
+// construction returns, so ready()/get() are immediately observable.
+void case_g()
+{
+  modern::sync::manual_reset_event cleanup_entered;
+  std::atomic<bool> cleanup_done{false};
+  auto subject = [&cleanup_entered, &cleanup_done]() -> modern::task<int>
+  {
+    // No gate: a blocking probe would deadlock inside the eager constructor.
+    cleanup_probe probe{&cleanup_entered, &cleanup_done, nullptr};
+    co_return 42;
+  }();
+  require(cleanup_entered.is_set(),
+    "immediate completion never entered frame cleanup");
+  require(cleanup_done.load(),
+    "immediate completion frame cleanup was never observed");
+  require(subject.ready(), "immediate completion was not ready");
+  require(subject.get() == 42, "immediate completion result changed");
+}
+
+// Detaching a suspended task must not cancel or leak the work: the producer
+// finishes on its own, cleans its frame, and publishes the result even though
+// no task object owns it any more.
+void case_h()
+{
+  modern::sync::manual_reset_event started;
+  modern::sync::manual_reset_event release;
+  modern::sync::manual_reset_event cleanup_entered;
+  modern::sync::manual_reset_event cleanup_finished;
+  std::atomic<bool> cleanup_done{false};
+  std::atomic<bool> body_done{false};
+  modern::thread_pool pool{1};
+  // Declared after the pool so the gate opens before the pool is joined.
+  event_releaser releaser{&release, &release};
+
+  auto gated = modern::submit(pool, [&started, &release]
+  {
+    started.set();
+    release.wait();
+    return 42;
+  });
+  // The coroutine body reads captures after its first suspension, so the
+  // lambda object must outlive the frame: a temporary lambda's captures die
+  // at the end of the declaration while the frame is still suspended.
+  auto subject_lambda =
+    [&gated, &cleanup_entered, &cleanup_done, &cleanup_finished, &body_done]()
+    -> modern::task<int>
+  {
+    cleanup_probe probe{&cleanup_entered, &cleanup_done, nullptr,
+      &cleanup_finished};
+    auto value = co_await std::move(gated);
+    body_done.store(true);
+    co_return value;
+  };
+  auto subject = subject_lambda();
+
+  require(started.wait_for(5s), "gated producer never started");
+  subject.detach();
+  require(!subject.valid(), "detached task still reports valid");
+  require(!subject.ready(), "detached task still reports ready");
+  release.set();
+  // cleanup_finished is set after body_done and cleanup_done on the worker,
+  // so reading them after the event wait is race-free.
+  require(cleanup_finished.wait_for(5s),
+    "detached producer never finished frame cleanup");
+  require(body_done.load(), "detached producer body never completed");
+  require(cleanup_done.load(),
+    "detached producer frame cleanup was never observed");
+}
+
+// A scheduler that rejects work must not terminate or be silently retried:
+// continuation dispatch falls back to inline execution once, and a rejection
+// of the chained submit surfaces through the task's exception state.
+void case_i()
+{
+  std::atomic<int> rejections{0};
+  modern::scheduler rejecting{
+    std::make_shared<rejecting_executor>(&rejections)};
+  modern::thread_pool pool{1};
+
+  // Subpath 1: dispatching the chained continuation through the rejecting
+  // scheduler falls back to inline execution; the chained body's own submit
+  // is rejected as well and the exception surfaces through get().
+  {
+    modern::sync::manual_reset_event started;
+    modern::sync::manual_reset_event gate;
+    event_releaser releaser{&gate, &gate};
+    auto producer = modern::submit(pool, [&started, &gate]
+    {
+      started.set();
+      gate.wait();
+      return 7;
+    });
+    auto chained = std::move(producer).then_on(rejecting,
+      [](int value) { return value + 1; });
+    require(started.wait_for(5s), "gated producer never started");
+    gate.set();
+    bool saw_rejection = false;
+    try
+    {
+      chained.get();
+    }
+    catch (const std::runtime_error& error)
+    {
+      saw_rejection =
+        std::string(error.what()) == "scheduler rejected the operation";
+    }
+    require(saw_rejection,
+      "chained scheduler rejection did not surface through get()");
+    require(rejections.load() == 2,
+      "expected exactly two rejections on the chained path");
+  }
+
+  // Subpath 2: awaiting a pending producer under a rejecting environment
+  // still delivers the value through the inline fallback.
+  {
+    modern::sync::manual_reset_event started;
+    modern::sync::manual_reset_event gate;
+    event_releaser releaser{&gate, &gate};
+    auto producer = modern::submit(pool, [&started, &gate]
+    {
+      started.set();
+      gate.wait();
+      return 43;
+    });
+    modern::task_environment environment;
+    environment.scheduler = rejecting;
+    modern::task_environment_scope scope{environment};
+    // Only the eager body reads the capture; named defensively so the frame
+    // never depends on temporary-lambda storage.
+    auto consumer_lambda = [&producer]() -> modern::task<int>
+    {
+      auto value = co_await std::move(producer);
+      co_return value;
+    };
+    auto consumer = consumer_lambda();
+    require(started.wait_for(5s), "gated producer never started");
+    gate.set();
+    require(consumer.get() == 43,
+      "awaited value was lost to scheduler rejection");
+    require(rejections.load() == 3,
+      "expected exactly three rejections across both paths");
+  }
+}
+
+void test_completion_observable_after_frame_cleanup()
+{
+  run_case("A value ordering", case_a);
+  run_case("B chained continuation ordering", case_b);
+  run_case("C void ordering", case_c);
+  run_case("D move-only ordering", case_d);
+  run_case("E exception path", case_e);
+  run_case("F cancellation path", case_f);
+  run_case("G immediate completion", case_g);
+  run_case("H detach", case_h);
+  run_case("I rejected scheduler", case_i);
+  require(completion_case_failures == 0,
+    "completion-ordering regression cases failed");
+}
 } // namespace
 
 int main()
@@ -362,6 +782,7 @@ int main()
   test_cancellation(pool);
   test_deadline_cancellation_controller(pool);
   test_move_only_and_races(pool);
+  test_completion_observable_after_frame_cleanup();
   pool.shutdown();
   pool.join();
 }

@@ -163,6 +163,91 @@ public:
       handle.resume();
   }
 
+  // Stages a result without publishing it. The public status_ stays pending,
+  // so no waiter, continuation, or awaiter can observe the result yet; the
+  // staged result is committed under the same mutex by publish_staged().
+  //
+  // Strong exception guarantee: if moving `value` into the state throws, the
+  // state remains pending and nothing is staged.
+  void stage_value(T value)
+  {
+    std::lock_guard lock(mutex_);
+
+    if (status_ != status::pending)
+      throw std::logic_error("task state was already completed");
+
+    value_.emplace(std::move(value));
+    staged_ = status::value;
+  }
+
+  // Stages an exception without publishing it. A null exception pointer is
+  // replaced with a runtime_error so the staged result is never empty.
+  void stage_exception(std::exception_ptr exception)
+  {
+    std::lock_guard lock(mutex_);
+
+    if (status_ != status::pending)
+      throw std::logic_error("task state was already completed");
+
+    exception_ = exception ? exception : std::make_exception_ptr(
+      std::runtime_error("unknown exception"));
+    staged_ = status::exception;
+  }
+
+  // Stages a stopped (cancelled) result without publishing it.
+  void stage_stopped()
+  {
+    std::lock_guard lock(mutex_);
+
+    if (status_ != status::pending)
+      throw std::logic_error("task state was already completed");
+
+    staged_ = status::stopped;
+  }
+
+  // Publishes the staged result. Called by the promise's final awaiter only
+  // after the coroutine frame has been destroyed, so frame-local destructors
+  // finish before any observer can see completion. The terminal status is
+  // committed under the mutex BEFORE continuations or awaiters are dispatched,
+  // so a concurrent waiter never observes a pending task with a committed
+  // result, and no observer is left pending if dispatch fails. This function
+  // is noexcept: dispatch allocates nothing (the continuation/awaiter vectors
+  // steal their existing buffers), and a continuation that throws propagates
+  // out and terminates rather than being swallowed and leaving a pending task.
+  //
+  // Lifetime contract: everything dispatched here allocates only from
+  // resource_ — the task environment's frame_resource, owned outside the
+  // coroutine frame and required to outlive it by contract. Nothing in this
+  // path references the destroyed frame.
+  void publish_staged() noexcept
+  {
+    std::pmr::vector<move_only_function> continuations{resource_};
+    std::vector<std::coroutine_handle<>> awaiters;
+
+    {
+      std::lock_guard lock(mutex_);
+
+      if (status_ != status::pending)
+        return;
+
+      if (staged_ == status::pending)
+      {
+        // No result was staged before final suspension: treat the task as
+        // stopped so no observer is left pending.
+        staged_ = status::stopped;
+      }
+
+      status_ = staged_;
+      continuations = std::move(continuations_);
+      awaiters = std::move(awaiters_);
+    }
+
+    cv_.notify_all();
+    run_all(std::move(continuations));
+    for (auto& handle : awaiters)
+      handle.resume();
+  }
+
   [[nodiscard]] bool done() const noexcept
   {
     std::lock_guard lock(mutex_);
@@ -240,6 +325,7 @@ private:
   mutable std::mutex mutex_;
   std::condition_variable cv_;
   status status_ = status::pending;
+  status staged_ = status::pending;
   bool consumed_ = false;
   std::optional<T> value_;
   std::exception_ptr exception_;
@@ -252,6 +338,14 @@ template<>
 class shared_state<void>
 {
 public:
+  enum class status
+  {
+    pending,
+    value,
+    exception,
+    stopped
+  };
+
   inline explicit shared_state(
     scheduler default_scheduler,
     memory::memory_resource* resource = memory::get_default_resource(),
@@ -305,10 +399,10 @@ public:
     {
       std::lock_guard lock(mutex_);
 
-      if (ready_)
+      if (status_ != status::pending)
         throw std::logic_error("task state was already completed");
 
-      ready_ = true;
+      status_ = status::value;
       continuations = std::move(continuations_);
       awaiters = std::move(awaiters_);
     }
@@ -327,12 +421,12 @@ public:
     {
       std::lock_guard lock(mutex_);
 
-      if (ready_)
+      if (status_ != status::pending)
         throw std::logic_error("task state was already completed");
 
       exception_ = exception ? exception : std::make_exception_ptr(
         std::runtime_error("unknown exception"));
-      ready_ = true;
+      status_ = status::exception;
       continuations = std::move(continuations_);
       awaiters = std::move(awaiters_);
     }
@@ -351,11 +445,84 @@ public:
     {
       std::lock_guard lock(mutex_);
 
-      if (ready_)
+      if (status_ != status::pending)
         throw std::logic_error("task state was already completed");
 
-      ready_ = true;
-      stopped_ = true;
+      status_ = status::stopped;
+      continuations = std::move(continuations_);
+      awaiters = std::move(awaiters_);
+    }
+
+    cv_.notify_all();
+    run_all(std::move(continuations));
+    for (auto& handle : awaiters)
+      handle.resume();
+  }
+
+  // Stages a result without publishing it. The public status_ stays pending,
+  // so no waiter, continuation, or awaiter can observe the result yet; the
+  // staged result is committed under the same mutex by publish_staged().
+  void stage_value()
+  {
+    std::lock_guard lock(mutex_);
+
+    if (status_ != status::pending)
+      throw std::logic_error("task state was already completed");
+
+    staged_ = status::value;
+  }
+
+  // Stages an exception without publishing it. A null exception pointer is
+  // replaced with a runtime_error so the staged result is never empty.
+  void stage_exception(std::exception_ptr exception)
+  {
+    std::lock_guard lock(mutex_);
+
+    if (status_ != status::pending)
+      throw std::logic_error("task state was already completed");
+
+    exception_ = exception ? exception : std::make_exception_ptr(
+      std::runtime_error("unknown exception"));
+    staged_ = status::exception;
+  }
+
+  // Stages a stopped (cancelled) result without publishing it.
+  void stage_stopped()
+  {
+    std::lock_guard lock(mutex_);
+
+    if (status_ != status::pending)
+      throw std::logic_error("task state was already completed");
+
+    staged_ = status::stopped;
+  }
+
+  // Publishes the staged result. Called by the promise's final awaiter only
+  // after the coroutine frame has been destroyed, so frame-local destructors
+  // finish before any observer can see completion. The terminal status is
+  // committed under the mutex BEFORE continuations or awaiters are dispatched,
+  // so no observer is left pending if dispatch fails. This function is
+  // noexcept: dispatch allocates nothing, and a continuation that throws
+  // propagates out and terminates rather than being swallowed.
+  //
+  // Lifetime contract: everything dispatched here allocates only from
+  // resource_ — the task environment's frame_resource, owned outside the
+  // coroutine frame and required to outlive it. Nothing references the frame.
+  void publish_staged() noexcept
+  {
+    std::pmr::vector<move_only_function> continuations{resource_};
+    std::vector<std::coroutine_handle<>> awaiters;
+
+    {
+      std::lock_guard lock(mutex_);
+
+      if (status_ != status::pending)
+        return;
+
+      if (staged_ == status::pending)
+        staged_ = status::stopped;
+
+      status_ = staged_;
       continuations = std::move(continuations_);
       awaiters = std::move(awaiters_);
     }
@@ -369,9 +536,9 @@ public:
   void take_value()
   {
     std::unique_lock lock(mutex_);
-    cv_.wait(lock, [this] { return ready_; });
+    cv_.wait(lock, [this] { return status_ != status::pending; });
 
-    if (stopped_)
+    if (status_ == status::stopped)
       throw operation_cancelled{};
 
     if (exception_)
@@ -385,7 +552,7 @@ public:
     {
       std::lock_guard lock(mutex_);
 
-      if (!ready_)
+      if (status_ == status::pending)
       {
         continuations_.push_back(std::move(continuation));
         return;
@@ -404,7 +571,7 @@ public:
     {
       std::lock_guard lock(mutex_);
 
-      if (!ready_)
+      if (status_ == status::pending)
       {
         awaiters_.push_back(handle);
         return;
@@ -420,13 +587,13 @@ public:
   [[nodiscard]] bool stopped() const noexcept
   {
     std::lock_guard lock(mutex_);
-    return stopped_;
+    return status_ == status::stopped;
   }
 
   [[nodiscard]] bool done() const noexcept
   {
     std::lock_guard lock(mutex_);
-    return ready_;
+    return status_ != status::pending;
   }
 
 private:
@@ -440,8 +607,8 @@ private:
   memory::memory_resource* resource_;
   mutable std::mutex mutex_;
   std::condition_variable cv_;
-  bool ready_ = false;
-  bool stopped_ = false;
+  status status_ = status::pending;
+  status staged_ = status::pending;
   bool consumed_ = false;
   std::exception_ptr exception_;
   std::pmr::vector<move_only_function> continuations_;

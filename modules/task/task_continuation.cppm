@@ -470,19 +470,49 @@ public:
 
     task get_return_object() { return task{state_}; }
     std::suspend_never initial_suspend() const noexcept { return {}; }
-    std::suspend_never final_suspend() const noexcept { return {}; }
+
+    // Destroys the coroutine frame at final suspension, then publishes the
+    // staged result. Because the awaiter runs after all frame-local objects
+    // (including the task environment captured by continuations) have been
+    // destroyed, no observer can see the task completed while a coroutine
+    // frame — and anything it destructed in order — is still alive.
+    //
+    // await_suspend() destroys the frame itself and returns true so the
+    // runtime does not attempt a second destruction; the handle and promise
+    // are never touched after destroy(). publish_staged() is noexcept and
+    // allocates only from the task environment's frame_resource, which
+    // outlives the frame by contract.
+    struct completion_awaiter
+    {
+      bool await_ready() const noexcept { return false; }
+
+      bool await_suspend(std::coroutine_handle<promise_type> handle) noexcept
+      {
+        auto state = std::move(handle.promise().state_);
+        handle.destroy();
+        state->publish_staged();
+        return true;
+      }
+
+      void await_resume() const noexcept {}
+    };
+
+    completion_awaiter final_suspend() noexcept { return {}; }
 
     template<class U>
       requires std::constructible_from<T, U>
     void return_value(U&& value)
     {
-      state_->set_value(T(std::forward<U>(value)));
+      // Stage the result without publishing it; completion_awaiter publishes
+      // after frame cleanup. If staging throws (the state was already
+      // completed), the exception is staged as an exception result instead.
+      try { state_->stage_value(T(std::forward<U>(value))); }
+      catch (...) { state_->stage_exception(std::current_exception()); }
     }
 
     void unhandled_exception() noexcept
     {
-      try { state_->set_exception(std::current_exception()); }
-      catch (...) {}
+      state_->stage_exception(std::current_exception());
     }
 
     detail::ready_awaiter<task_environment> await_transform(this_task::environment_query) noexcept
@@ -575,6 +605,11 @@ public:
   bool ready() const noexcept { return state_ && state_->done(); }
   void start() const {}
 
+  // Blocks on THIS task's shared state only: it waits for this task's own
+  // completion (value/exception/stopped) via its condition variable. It does
+  // not join or wait on unrelated scheduled work, and it does not observe any
+  // frame-local cleanup of other coroutines. After the promise publishes the
+  // staged result (post frame-destroy), the waiting thread is released.
   T get()
   {
     return consume_state()->take_value();
@@ -760,13 +795,38 @@ public:
 
     task get_return_object() { return task{state_}; }
     std::suspend_never initial_suspend() const noexcept { return {}; }
-    std::suspend_never final_suspend() const noexcept { return {}; }
-    void return_void() { state_->set_value(); }
+
+    // Destroys the coroutine frame at final suspension, then publishes the
+    // staged result. Because the awaiter runs after all frame-local objects
+    // have been destroyed, no observer can see the task completed while a
+    // coroutine frame — and anything it destructed in order — is still alive.
+    //
+    // await_suspend() destroys the frame itself and returns true so the
+    // runtime does not attempt a second destruction; the handle and promise
+    // are never touched after destroy(). publish_staged() is noexcept and
+    // allocates only from the task environment's frame_resource, which
+    // outlives the frame by contract.
+    struct completion_awaiter
+    {
+      bool await_ready() const noexcept { return false; }
+
+      bool await_suspend(std::coroutine_handle<promise_type> handle) noexcept
+      {
+        auto state = std::move(handle.promise().state_);
+        handle.destroy();
+        state->publish_staged();
+        return true;
+      }
+
+      void await_resume() const noexcept {}
+    };
+
+    completion_awaiter final_suspend() noexcept { return {}; }
+    void return_void() { state_->stage_value(); }
 
     void unhandled_exception() noexcept
     {
-      try { state_->set_exception(std::current_exception()); }
-      catch (...) {}
+      state_->stage_exception(std::current_exception());
     }
 
     detail::ready_awaiter<task_environment> await_transform(this_task::environment_query) noexcept { return {environment_}; }
@@ -828,6 +888,8 @@ public:
   bool valid() const noexcept { return static_cast<bool>(state_); }
   bool ready() const noexcept { return state_ && state_->done(); }
   void start() const {}
+  // Blocks on THIS task's shared state only; does not join unrelated
+  // scheduled work. Released once the promise publishes the staged result.
   void get() { consume_state()->take_value(); }
   void detach() noexcept { state_.reset(); }
   awaiter operator co_await() && { return {consume_state()}; }
