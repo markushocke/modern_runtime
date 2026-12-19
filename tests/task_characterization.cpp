@@ -9,6 +9,7 @@
 #include <stop_token>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 import modern.runtime;
@@ -433,10 +434,41 @@ private:
   modern::sync::manual_reset_event* hold_;
 };
 
+// The producer cannot complete until the calling test has returned from
+// the eager coroutine constructor and explicitly releases it. Otherwise a
+// ready co_await could run the blocking frame destructor on the test thread
+// itself, preventing that thread from ever opening the cleanup gate.
+// Coroutine parameters (including the result factory) live in the frame.
+template<class Factory>
+auto gated_cleanup_task(
+    modern::thread_pool& pool,
+    modern::sync::manual_reset_event& started,
+    modern::sync::manual_reset_event& release,
+    modern::sync::manual_reset_event& cleanup_entered,
+    std::atomic<bool>& cleanup_done,
+    modern::sync::manual_reset_event& hold,
+    Factory make_result) -> modern::task<decltype(make_result())>
+{
+  cleanup_probe probe{&cleanup_entered, &cleanup_done, &hold};
+  co_await modern::submit(pool, [&started, &release]
+  {
+    started.set();
+    release.wait();
+  });
+  if constexpr (std::is_void_v<decltype(make_result())>)
+  {
+    make_result();
+    co_return;
+  }
+  else
+    co_return make_result();
+}
+
 int completion_case_failures = 0;
 
 void run_case(const char* name, void (*fn)())
 {
+  std::fprintf(stderr, "CASE %s: START\n", name);
   try { fn(); std::printf("CASE %s: PASS\n", name); }
   catch (const std::exception& e)
   {
@@ -454,12 +486,9 @@ void case_a()
   std::atomic<bool> cleanup_done{false};
   modern::thread_pool pool{1};
   event_releaser releaser{&release, &hold};
-  auto subject = [&]() -> modern::task<int>
-  {
-    cleanup_probe probe{&cleanup_entered, &cleanup_done, &hold};
-    co_await modern::submit(pool, [&started] { started.set(); });
-    co_return 42;
-  }();
+  auto subject = gated_cleanup_task(
+    pool, started, release, cleanup_entered, cleanup_done, hold,
+    [] { return 42; });
   require(started.wait_for(5s), "gated task never reached its suspension");
   release.set();
   require(cleanup_entered.wait_for(5s), "frame local destructor never ran");
@@ -480,12 +509,9 @@ void case_b()
   std::atomic<bool> cleanup_done{false};
   modern::thread_pool pool{2};
   event_releaser releaser{&release, &hold};
-  auto parent = [&]() -> modern::task<int>
-  {
-    cleanup_probe probe{&cleanup_entered, &cleanup_done, &hold};
-    co_await modern::submit(pool, [&started] { started.set(); });
-    co_return 42;
-  }();
+  auto parent = gated_cleanup_task(
+    pool, started, release, cleanup_entered, cleanup_done, hold,
+    [] { return 42; });
   require(started.wait_for(5s), "gated task never reached its suspension");
   release.set();
   require(cleanup_entered.wait_for(5s), "frame local destructor never ran");
@@ -510,11 +536,9 @@ void case_c()
   std::atomic<bool> cleanup_done{false};
   modern::thread_pool pool{1};
   event_releaser releaser{&release, &hold};
-  auto subject = [&]() -> modern::task<void>
-  {
-    cleanup_probe probe{&cleanup_entered, &cleanup_done, &hold};
-    co_await modern::submit(pool, [&started] { started.set(); });
-  }();
+  auto subject = gated_cleanup_task(
+    pool, started, release, cleanup_entered, cleanup_done, hold,
+    [] {});
   require(started.wait_for(5s), "gated task never reached its suspension");
   release.set();
   require(cleanup_entered.wait_for(5s), "frame local destructor never ran");
@@ -533,12 +557,9 @@ void case_d()
   std::atomic<bool> cleanup_done{false};
   modern::thread_pool pool{1};
   event_releaser releaser{&release, &hold};
-  auto subject = [&]() -> modern::task<std::unique_ptr<int>>
-  {
-    cleanup_probe probe{&cleanup_entered, &cleanup_done, &hold};
-    co_await modern::submit(pool, [&started] { started.set(); });
-    co_return std::make_unique<int>(42);
-  }();
+  auto subject = gated_cleanup_task(
+    pool, started, release, cleanup_entered, cleanup_done, hold,
+    [] { return std::make_unique<int>(42); });
   require(started.wait_for(5s), "gated task never reached its suspension");
   release.set();
   require(cleanup_entered.wait_for(5s), "frame local destructor never ran");
@@ -772,16 +793,26 @@ void test_completion_observable_after_frame_cleanup()
 
 int main()
 {
+  std::fprintf(stderr, "START small_submit_allocations\n");
   test_small_submit_allocations();
+  std::fprintf(stderr, "START suspended_handler_lifetimes\n");
   test_suspended_handler_lifetimes();
   modern::thread_pool pool{4};
+  std::fprintf(stderr, "START composition\n");
   test_composition(pool);
+  std::fprintf(stderr, "START environment\n");
   test_environment(pool);
+  std::fprintf(stderr, "START deadline_merge_and_async_scope\n");
   test_deadline_merge_and_async_scope(pool);
+  std::fprintf(stderr, "START cancellation\n");
   test_cancellation(pool);
+  std::fprintf(stderr, "START deadline_cancellation_controller\n");
   test_deadline_cancellation_controller(pool);
+  std::fprintf(stderr, "START move_only_and_races\n");
   test_move_only_and_races(pool);
+  std::fprintf(stderr, "START completion_observable_after_frame_cleanup\n");
   test_completion_observable_after_frame_cleanup();
+  std::fprintf(stderr, "START pool shutdown/join\n");
   pool.shutdown();
   pool.join();
 }
